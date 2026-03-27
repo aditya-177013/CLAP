@@ -1,0 +1,368 @@
+# Audio Transition Recommendation System — Final Design (v3)
+
+> **Revision 3** — Incorporates ML systems reviewer feedback: phased complexity, simplified MVP, deferred heavy architecture.
+
+---
+
+## 1. Core Design Principles
+
+| Principle | Implementation |
+|---|---|
+| Transition ≠ Similarity | Directional scoring function, not embedding distance |
+| Two modes of good transition | Continuity (smooth flow) + Controlled contrast (intentional shift) |
+| Complexity must match data scale | Simple model first, add complexity only when data justifies it |
+| Next-step prediction, not nearest neighbor | The model learns "what comes next," not "what sounds the same" |
+| Contrast candidates must survive retrieval | Explicit diversity sampling in Stage 1 |
+
+---
+
+## 2. Architecture — Phased Complexity
+
+### Phase 1: Simple but Powerful
+
+```
+A_end audio → CLAP (frozen) → z1 (512d)
+B_start audio → CLAP (frozen) → z2 (512d)
+
+hand_features = [bpm_diff, energy_diff, key_compat]
+
+features = [z1, z2, z2 - z1, |z2 - z1|, hand_features]
+
+score = MLP(features) → scalar
+```
+
+```python
+class TransitionScorerV1(nn.Module):
+    """Phase 1: CLAP embeddings + handcrafted features + MLP."""
+    
+    def __init__(self, clap_dim=512, hand_dim=3):
+        super().__init__()
+        # Input: z1, z2, z2-z1, |z2-z1| (4 * clap_dim) + hand features
+        input_dim = clap_dim * 4 + hand_dim
+        
+        self.mlp = nn.Sequential(
+            nn.Linear(input_dim, 512),
+            nn.GELU(),
+            nn.Dropout(0.2),
+            nn.Linear(512, 128),
+            nn.GELU(),
+            nn.Dropout(0.1),
+            nn.Linear(128, 32),
+            nn.GELU(),
+            nn.Linear(32, 1)
+        )
+    
+    def forward(self, z1, z2, hand_features):
+        diff = z2 - z1
+        mag = diff.abs()
+        x = torch.cat([z1, z2, diff, mag, hand_features], dim=-1)
+        return self.mlp(x)
+```
+
+**Hand-crafted features (Phase 1 only 3):**
+- `bpm_diff`: `(bpm_b - bpm_a) / bpm_a` — normalized tempo difference
+- `energy_diff`: `rms_b - rms_a` — energy level change
+- `key_compat`: binary, 1 if Camelot-wheel compatible
+
+**Why this works for Phase 1:**
+- `[z2 - z1]` captures direction of change (what shifted)
+- `[|z2 - z1|]` captures magnitude of change (how much shifted)
+- MLP learns *when* large magnitude is good (contrast) vs. bad (incompatible)
+- Hand features give explicit music-theory grounding
+- Small enough to train on ~5K–10K pairs without overfitting
+
+### Phase 2: Add Cross-Attention + Temporal (When Justified)
+
+Upgrade to this **only after** Phase 1 is validated and you have ≥20K transition pairs:
+
+```python
+class TransitionScorerV2(nn.Module):
+    """Phase 2: Cross-attention scorer with lightweight temporal features."""
+    
+    def __init__(self, clap_dim=512, temporal_dim=64, hand_dim=3, d_model=256, nhead=4):
+        super().__init__()
+        # Project CLAP into token
+        self.clap_proj = nn.Linear(clap_dim, d_model)
+        
+        # Lightweight temporal: small 1D-CNN over mel frames
+        self.temporal_cnn = nn.Sequential(
+            nn.Conv1d(80, 64, kernel_size=3, padding=1),  # 80 mel bins
+            nn.GELU(),
+            nn.AdaptiveAvgPool1d(8),  # compress to 8 time steps
+        )
+        self.temporal_proj = nn.Linear(temporal_dim, d_model)
+        
+        # Hand features as a token
+        self.hand_proj = nn.Linear(hand_dim, d_model)
+        
+        # Cross-attention: B attends to A → inherently directional
+        self.cross_attn = nn.MultiheadAttention(d_model, nhead, batch_first=True)
+        self.norm = nn.LayerNorm(d_model)
+        
+        # Dynamics branch (preserved from Phase 1)
+        self.dynamics = nn.Sequential(
+            nn.Linear(d_model * 4, d_model),
+            nn.GELU(),
+        )
+        
+        # Final scoring
+        self.score_head = nn.Sequential(
+            nn.Linear(d_model * 2, 128),
+            nn.GELU(),
+            nn.Dropout(0.1),
+            nn.Linear(128, 1)
+        )
+    
+    def encode(self, z_clap, mel_frames, hand_features):
+        clap_token = self.clap_proj(z_clap).unsqueeze(1)        # (B, 1, d)
+        temporal = self.temporal_cnn(mel_frames)                  # (B, 64, 8)
+        temporal_tokens = self.temporal_proj(temporal.transpose(1, 2))  # (B, 8, d)
+        hand_token = self.hand_proj(hand_features).unsqueeze(1)  # (B, 1, d)
+        return torch.cat([clap_token, temporal_tokens, hand_token], dim=1)  # (B, 10, d)
+    
+    def forward(self, z1_clap, z1_mel, z1_hand, z2_clap, z2_mel, z2_hand):
+        ctx_a = self.encode(z1_clap, z1_mel, z1_hand)
+        ctx_b = self.encode(z2_clap, z2_mel, z2_hand)
+        
+        # Cross-attention: B queries, A provides context
+        cross_out, _ = self.cross_attn(query=ctx_b, key=ctx_a, value=ctx_a)
+        cross_out = self.norm(cross_out + ctx_b)
+        cross_summary = cross_out.mean(dim=1)
+        
+        # Dynamics (direction + magnitude of mean embeddings)
+        mean_a, mean_b = ctx_a.mean(1), ctx_b.mean(1)
+        dynamics = self.dynamics(torch.cat([mean_a, mean_b, mean_b - mean_a, (mean_b - mean_a).abs()], dim=-1))
+        
+        return self.score_head(torch.cat([cross_summary, dynamics], dim=-1))
+```
+
+**Upgrade criteria — move to Phase 2 only when:**
+- [ ] Phase 1 model achieves baseline Hit@10 > random
+- [ ] You have ≥20K labeled transition pairs
+- [ ] Phase 1 model specifically fails on energy/temporal transitions (diagnose first)
+
+### Phase 3: Full Multi-Stream (Production)
+
+Add only if Phase 2 validates the need:
+- Additional music features (onset density, spectral centroid, downbeat phase)
+- Curriculum learning with 4-phase negative schedule
+- Spotify feature distillation
+- Self-attention fusion before cross-attention
+
+---
+
+## 3. Training Strategy
+
+### 3.1 Loss Function (Phased)
+
+#### Phase 1: Keep it simple
+```
+Loss = λ₁ · L_contrastive + λ₂ · L_ranking
+
+L_contrastive: InfoNCE over (A, B+, B-) with in-batch negatives
+L_ranking:     Margin ranking loss where DJ-mix > playlist-adjacent > random
+```
+
+No L_mode (transition mode classification) — labeling is too noisy early on. The model learns contrast implicitly through data balance and hard negatives.
+
+#### Phase 2: Add auxiliary tasks
+```
+Loss = λ₁ · L_contrastive + λ₂ · L_ranking + λ₃ · L_auxiliary
+
+L_auxiliary:
+  - Predict BPM ratio (regression)
+  - Predict energy delta (regression)
+  - Predict key compatibility (binary)
+```
+
+#### Phase 3 (if needed): Add soft mode signal
+```
+Instead of hard continuity/contrast labels, use:
+  mode_proxy = |energy_delta| + |bpm_delta|
+  → Continuous proxy for "how contrasty is this transition"
+  → Regression target, not classification
+```
+
+### 3.2 Data Balance
+
+```
+Per training batch:
+  40% — DJ-mix transitions (primarily contrast, positive)
+  25% — Same-track adjacent segments (continuity, positive)  
+   5% — Curated gold pairs (positive, sample weight 5x)
+  15% — Hard negatives (same BPM but bad match)
+  15% — Random negatives (easy)
+```
+
+### 3.3 Hard Negative Strategy
+
+Phase 1 negatives:
+```
+Easy:   Random cross-song pairs (different genre, different BPM)
+Medium: Same genre, random pairing
+Hard:   Same BPM + compatible key, but CLASHING timbre/energy
+```
+
+Phase 2 adds:
+```
+Harder: Similar CLAP embedding but bad transition (temporal mismatch)
+Tricky: "Almost good" contrast — large energy jump but rhythmically incompatible
+```
+
+> [!TIP]
+> **Don't over-complicate negatives in Phase 1.** Random negatives + same-genre negatives are sufficient to learn the basics. Hard negatives become critical only after the model has learned basic compatibility.
+
+---
+
+## 4. Retrieval — Similarity + Diversity Split
+
+### The Problem
+
+Pure ANN (nearest neighbor) retrieval systematically kills contrast candidates — they live far away in embedding space.
+
+### The Fix: 50/50 Retrieval
+
+```python
+def retrieve_candidates(z_a, metadata_a, index, k_final=10):
+    """Two-pronged retrieval: similarity + diversity."""
+    
+    # Prong 1: Similarity-based (catches continuity candidates)
+    similar = index.search(
+        z_a, k=100,
+        filter={
+            "bpm": (0.94 * bpm_a, 1.06 * bpm_a),
+            "key": camelot_compatible(key_a)
+        }
+    )
+    
+    # Prong 2: Diversity-based (catches contrast candidates)
+    # Retrieve candidates that are DIFFERENT but rhythmically compatible
+    diverse = index.search_diverse(
+        z_a, k=100,
+        filter={
+            "bpm": (0.90 * bpm_a, 1.10 * bpm_a),  # wider BPM
+            # NO key filter — contrast transitions can change key
+        },
+        diversity_weight=0.5  # balance relevance vs. diversity
+    )
+    
+    # Merge + deduplicate → 150-200 unique candidates
+    candidates = deduplicate(similar + diverse)
+    
+    # Stage 2: Full model re-ranking
+    scores = model.score_batch(z_a, [c.embedding for c in candidates])
+    return top_k(candidates, scores, k=k_final)
+```
+
+**Implementation options for `search_diverse`:**
+- **MMR (Maximal Marginal Relevance):** Re-ranks by `λ * relevance - (1-λ) * max_similarity_to_already_selected`
+- **Random sampling within BPM filter:** Simple, effective for Phase 1
+- **Cluster-based:** Retrieve from different embedding space clusters
+
+---
+
+## 5. Evaluation Metrics
+
+### Standard Metrics
+| Metric | What It Tests | Target (Phase 1) |
+|---|---|---|
+| **Hit@10** | Does the real next track appear in top 10? | > random baseline |
+| **Hit@50** | Does it appear in top 50? | > BPM+key heuristic |
+| **MRR** | Mean reciprocal rank of ground truth | > 0.1 |
+
+### Contrast-Specific Metrics (Critical)
+
+| Metric | What It Tests | Why It Matters |
+|---|---|---|
+| **Contrast Recall@K** | Of known contrast transitions in test set, what fraction appear in top-K? | Detects similarity collapse — if this drops, the model is ignoring contrast mode |
+| **Continuity Recall@K** | Same, but for continuity transitions | Sanity check — this should be easy |
+| **Mode Balance Ratio** | `Contrast Recall@K / Continuity Recall@K` | Should be between 0.5 and 1.5. If << 0.5, model collapsed to similarity |
+
+### Human Evaluation
+- Listening test: 20 query songs × top-5 suggestions = 100 pairs to rate (1–5 scale)
+- Rate separately: "Does this feel like a natural continuation?" and "Does this feel like an intentional, satisfying shift?"
+- Track both modes independently
+
+---
+
+## 6. Execution Plan — Final
+
+### Phase 1: MVP (Weeks 1–5)
+
+| Week | Focus | Deliverable |
+|---|---|---|
+| **1** | Environment + Data | Project structure, FMA-Small (8K tracks), UnmixDB, HF `djmix/transitions`, segment extraction pipeline |
+| **2** | Features | CLAP embeddings for all segments, BPM (madmom), RMS energy (librosa), key (librosa). Stored as `.npy` + metadata CSV |
+| **3** | V1 Model | `TransitionScorerV1` (MLP), InfoNCE + ranking loss, trained on ~5K–10K pairs |
+| **4** | Retrieval | FAISS index, 50/50 similarity+diversity retrieval, heuristic filters, FastAPI endpoint |
+| **5** | Frontend + Eval | React UI with crossfade preview, evaluation: Hit@K, **Contrast Recall@K**, listening test (20 songs) |
+
+**Phase 1 decision gate:**
+- ✅ Proceed to Phase 2 if: Hit@10 > random, Contrast Recall@10 > 0, listening scores ≥ 3/5 on average
+- 🔄 Stay in Phase 1 if: Model shows similarity collapse (Contrast Recall ≈ 0) → fix data balance
+- ❌ Rethink if: Hit@10 ≈ random even after tuning → CLAP embeddings may not separate transition quality
+
+### Phase 2: Cross-Attention + Data Scale (Weeks 6–11)
+
+| Week | Focus | Deliverable |
+|---|---|---|
+| **6–7** | Data Expansion | 1001Tracklists scraping, YouTube DJ set downloads, tracklist alignment, 10K–20K real transition pairs |
+| **8–9** | Architecture Upgrade | `TransitionScorerV2` (cross-attention + temporal CNN), auxiliary losses, A/B test vs. V1 |
+| **10** | Spotify (Tier 3) | Spotify preview audio pipeline, hybrid index (FMA + Spotify previews) |
+| **11** | Evaluation | Target: ≥25% improvement in Hit@10, ≥2x improvement in Contrast Recall@10 |
+
+**Phase 2 decision gate:**
+- ✅ Proceed if: Cross-attention measurably outperforms MLP on contrast transitions
+- 🔄 If not: The bottleneck is data quality, not architecture → invest in more DJ mix data
+
+### Phase 3: Production (Weeks 12–16)
+
+| Week | Focus | Deliverable |
+|---|---|---|
+| **12–13** | Scale + Optimize | Qdrant migration, ONNX export, Redis caching, <500ms latency |
+| **14** | Full Features | Additional music features (only those validated in Phase 2), Spotify distillation (Tier 2) |
+| **15** | UX Polish | Transition mode labels, waveform viz, chain-mixing mode, user feedback loop |
+| **16** | Deploy | Docker, monitoring, periodic retraining with user feedback |
+
+---
+
+## 7. Technology Stack
+
+| Component | Phase 1 | Phase 2+ |
+|---|---|---|
+| **Embeddings** | CLAP (LAION, frozen, `transformers`) | Same |
+| **Audio features** | `librosa` (RMS, key), `madmom` (BPM) | + mel spectrograms, onset detection |
+| **Model** | PyTorch, `TransitionScorerV1` | `TransitionScorerV2` |
+| **Vector DB** | `faiss-cpu` | Qdrant (native metadata filters) |
+| **API** | FastAPI + uvicorn | Same + Redis cache |
+| **Frontend** | React + Web Audio API | Same + waveform visualization |
+| **Data** | FMA-Small, UnmixDB, HF transitions | + 1001Tracklists, YouTube DJ sets |
+| **Audio download** | `yt-dlp`, `pydub` | Same |
+| **Training** | Single GPU (Colab/local) | Multi-GPU if needed |
+
+---
+
+## 8. Risk Matrix — Final
+
+| Risk | Likelihood | Impact | Mitigation | When to Worry |
+|---|---|---|---|---|
+| Similarity collapse | **High** | Critical | 40% contrast data ratio, Contrast Recall@K metric, diversity retrieval | Contrast Recall@K < 0.05 |
+| Insufficient DJ mix data | Medium | High | Start with UnmixDB + HF transitions (~2K–5K pairs). Supplement with same-track continuity. | Hit@K doesn't improve with more training |
+| CLAP embeddings too generic | Medium | Medium | Phase 1 will reveal this. If Hit@K ≈ random, CLAP may need fine-tuning or replacement. | Phase 1 evaluation |
+| Temporal stream adds noise | Medium | Low | Deferred to Phase 2. Only add if Phase 1 fails on energy transitions. | N/A until Phase 2 |
+| Spotify distillation too lossy | Medium | Medium | Use preview audio (Tier 3) as primary. Distillation (Tier 2) as fallback. | Rank correlation < 0.5 |
+| Over-engineering too early | **High** | Medium | **Start simple.** Phase 1 is deliberately minimal. Add complexity only at decision gates. | Building Phase 2 before Phase 1 is validated |
+
+---
+
+## 9. Summary of Decisions
+
+| Decision | v2 (Previous) | v3 (Final) | Rationale |
+|---|---|---|---|
+| Phase 1 model | CrossAttention Transformer | **MLP with `[z1, z2, z2-z1, \|z2-z1\|]`** | Match model complexity to data scale |
+| Temporal stream | Phase 1 | **Phase 2 only** | Too noisy with limited data, CLAP covers basics |
+| L_mode loss | Phase 1 | **Removed** (soft proxy in Phase 3 if needed) | Labels are ambiguous; implicit learning via data balance |
+| Feature count | 6+ features | **3 features** (BPM, energy, key) | Reduce noise, easier debugging |
+| Retrieval | Relaxed filters for contrast | **50/50 similarity + diversity split** | Explicit mechanism to rescue contrast candidates |
+| Evaluation | Hit@K only | **Hit@K + Contrast Recall@K + Mode Balance Ratio** | Must track similarity collapse from day one |
+| Phase gates | Implicit | **Explicit go/no-go criteria** | Prevents premature complexity |

@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.backends._legacy:_Backend"
+
+[project]
+name = "audio-transitions"
+version = "0.1.0"
+description = "Deep learning system for recommending audio transitions between songs"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.0",
+    "torchaudio>=2.0",
+    "transformers>=4.30",
+    "peft>=0.10",
+    "accelerate>=0.25",
+    "librosa>=0.10",
+    "madmom>=0.17",
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "pydub>=0.25",
+    "faiss-cpu>=1.7",
+    "fastapi>=0.100",
+    "uvicorn>=0.23",
+    "yt-dlp>=2024.0",
+    "tqdm>=4.65",
+    "scikit-learn>=1.3",
+    "soundfile>=0.12",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "ipython",
+    "matplotlib",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

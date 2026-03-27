@@ -1,0 +1,80 @@
+# Walkthrough: Project Scaffolding + LoRA Fine-Tuning
+
+## What Was Built
+
+Complete Phase 1 codebase for audio transition recommendations with **LoRA fine-tuning of the CLAP audio encoder**.
+
+## Architecture
+
+```
+A_end audio → CLAP + LoRA adapters → z1 ─┐
+                                           ├→ [z1, z2, z2-z1, |z2-z1|, hand] → MLP → score
+B_start audio → CLAP + LoRA adapters → z2 ─┘
+```
+
+**What gets trained:**
+- ✅ LoRA adapter weights (~1-3% of CLAP params)
+- ✅ MLP scorer (all weights)
+- ❌ Base CLAP weights (frozen)
+
+## Project Structure
+
+```
+d:/CLAP/
+├── pyproject.toml                        # Dependencies (torch, peft, transformers, etc.)
+├── README.md
+├── notebooks/
+│   └── colab_train.py                    # Self-contained Colab training script
+└── src/audio_transitions/
+    ├── config.py                         # Central configuration
+    ├── data/
+    │   ├── segment_extractor.py          # Extract first/last 5s from tracks
+    │   └── dataset.py                    # Balanced sampling (40% contrast, 25% continuity, etc.)
+    ├── features/
+    │   └── extractor.py                  # CLAP embeddings, BPM, RMS, key, Camelot wheel
+    ├── model/
+    │   ├── scorer.py                     # TransitionScorerV1 (MLP)
+    │   ├── clap_lora.py                  # LoRA-adapted CLAP encoder (NEW)
+    │   └── transition_model.py           # End-to-end model (NEW)
+    ├── training/
+    │   ├── trainer.py                    # Basic trainer (frozen CLAP)
+    │   └── lora_trainer.py              # LoRA trainer with Colab optimizations (NEW)
+    ├── retrieval/
+    │   └── retriever.py                  # Two-stage FAISS + diversity retrieval
+    ├── evaluation/
+    │   └── metrics.py                    # Hit@K, Contrast Recall@K, Mode Balance Ratio
+    └── api/
+        └── server.py                     # FastAPI endpoints
+```
+
+## LoRA Fine-Tuning Details
+
+| Setting | T4 (16GB) | A100 (40GB) |
+|---|---|---|
+| LoRA rank | 4 | 8–16 |
+| Batch size | 8 | 32 |
+| Grad accumulation | 8 | 2 |
+| Effective batch | 64 | 64 |
+| Mixed precision | fp16 ✅ | fp16 ✅ |
+| LoRA LR | 1e-5 | 1e-5 |
+| Scorer LR | 1e-4 | 1e-4 |
+
+**Key implementation decisions:**
+- **Differential learning rates:** LoRA adapters train at 0.1x the scorer's LR to prevent catastrophic forgetting
+- **Auto-detection of target modules:** Scans CLAP architecture to find attention projection layers
+- **Adapter-only checkpoints:** Saves ~5MB instead of ~1GB, practical for Colab/Drive storage
+- **merge_and_unload:** Can merge LoRA weights into base model for zero-overhead inference
+
+## Colab Workflow
+
+1. Upload project to Colab or clone from git
+2. `!pip install torch torchaudio transformers peft accelerate librosa soundfile tqdm pandas`
+3. Run [colab_train.py](file:///d:/CLAP/notebooks/colab_train.py) — includes environment check, demo data, training
+4. Download LoRA adapter (~5MB) from `/content/models/best/lora_adapter/`
+
+## Next Steps
+
+- [ ] Download real datasets (FMA-Small, UnmixDB, HF transitions)
+- [ ] Replace demo data with real CLAP embeddings
+- [ ] Run end-to-end training on Colab
+- [ ] Build React frontend
